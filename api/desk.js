@@ -111,6 +111,13 @@ function clearSession(res) {
   res.setHeader("Set-Cookie", `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
 }
 
+function ratingsOf(engagement) {
+  const done = engagement.raters.filter((row) => row.submittedAt);
+  return done.flatMap((row) =>
+    ITEMS.map((item) => ({ itemKey: item.id, value: Number(row.answers?.[item.id] ?? 0) })),
+  );
+}
+
 function send(res, status, body) {
   res.status(status).json(body);
 }
@@ -213,16 +220,24 @@ export default async function handler(req, res) {
       const engagement = data.engagements.find((row) => row.reportToken === reportToken);
       if (!engagement) return send(res, 200, { found: false });
       const done = engagement.raters.filter((row) => row.submittedAt);
+      const prior = engagement.priorId ? data.engagements.find((row) => row.id === engagement.priorId) : null;
       return send(res, 200, {
         found: true,
         subjectName: engagement.subjectName,
         subjectRole: engagement.subjectRole,
         site: engagement.site,
+        round: engagement.round || 1,
+        prior: prior
+          ? {
+              round: prior.round || 1,
+              invited: prior.raters.length,
+              done: prior.raters.filter((row) => row.submittedAt).length,
+              ratings: ratingsOf(prior),
+            }
+          : null,
         invited: engagement.raters.length,
         done: done.length,
-        ratings: done.flatMap((row) =>
-          ITEMS.map((item) => ({ itemKey: item.id, value: Number(row.answers?.[item.id] ?? 0) })),
-        ),
+        ratings: ratingsOf(engagement),
         comments: done.flatMap((row) =>
           CATS.map((cat) => ({ categoryId: cat.id, body: row.comments?.[cat.id] || "" })).filter((row) => row.body.trim()),
         ),
@@ -243,6 +258,9 @@ export default async function handler(req, res) {
           subjectName: row.subjectName,
           subjectRole: row.subjectRole,
           site: row.site,
+          round: row.round || 1,
+          priorId: row.priorId || null,
+          nextId: data.engagements.find((next) => next.priorId === row.id)?.id || null,
           reportLink: `${base}/?report=${row.reportToken}`,
           raterCount: row.raters.length,
           doneCount: row.raters.filter((rater) => rater.submittedAt).length,
@@ -273,6 +291,38 @@ export default async function handler(req, res) {
       });
       await save(data);
       return send(res, 200, { id: data.engagements[0].id });
+    }
+    if (req.method === "POST" && op === "rerun") {
+      const body = await readBody(req);
+      const source = data.engagements.find((row) => row.id === clean(body.engagementId, 80));
+      if (!source) return send(res, 404, { error: "Engagement not found." });
+      const existing = data.engagements.find((row) => row.priorId === source.id);
+      if (existing) return send(res, 200, { id: existing.id, round: existing.round || 2, existed: true });
+      const id = randomBytes(12).toString("base64url");
+      const round = (source.round || 1) + 1;
+      data.engagements.unshift({
+        id,
+        subjectName: source.subjectName,
+        subjectRole: source.subjectRole,
+        site: source.site,
+        reportToken: token(),
+        createdAt: new Date().toISOString(),
+        round,
+        priorId: source.id,
+        raters: source.raters.map((rater) => ({
+          id: randomBytes(12).toString("base64url"),
+          name: rater.name,
+          email: rater.email,
+          vantage: rater.vantage,
+          token: token(),
+          sentAt: null,
+          submittedAt: null,
+          answers: {},
+          comments: {},
+        })),
+      });
+      await save(data);
+      return send(res, 200, { id, round, raters: source.raters.length, existed: false });
     }
     if (req.method === "POST" && op === "rater") {
       const body = await readBody(req);
@@ -317,12 +367,14 @@ export default async function handler(req, res) {
       if (rater.submittedAt) return send(res, 400, { error: "This rater already finished." });
       const link = `${originOf(req)}/?r=${rater.token}`;
       const who = [engagement.subjectName, engagement.subjectRole, engagement.site].filter(Boolean).join(", ");
+      const roundNote = (engagement.round || 1) > 1 ? ` (Round ${engagement.round})` : "";
       const key = process.env.RESEND_API_KEY;
       if (!key) return send(res, 200, { sent: false, reason: "Mail is not configured yet. Copy the link.", link });
       const text = [
         `${rater.name},`,
         "",
-        `You have been asked to rate ${who} on the OR Influence and Collaboration Assessment.`,
+        `You have been asked to rate ${who} on the OR Influence and Collaboration Assessment${roundNote}.`,
+        ...(roundNote ? ["You may have rated this person before. This is a new round and your earlier link no longer applies. Please use the link below."] : []),
         `It is 15 items and takes about 6 to 8 minutes. Rate only what you have actually observed.`,
         "",
         "Your link is private:",
@@ -338,7 +390,7 @@ export default async function handler(req, res) {
         body: JSON.stringify({
           from: "Bellomo Leadership <assessments@thecourageeconomy.net>",
           to: [rater.email],
-          subject: `Please rate ${engagement.subjectName} — OR Influence and Collaboration`,
+          subject: `Please rate ${engagement.subjectName} — OR Influence and Collaboration${roundNote}`,
           text,
         }),
       });
