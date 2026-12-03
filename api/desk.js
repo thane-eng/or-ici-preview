@@ -118,6 +118,44 @@ function ratingsOf(engagement) {
   );
 }
 
+async function mailRater(key, engagement, rater, link) {
+  const who = [engagement.subjectName, engagement.subjectRole, engagement.site].filter(Boolean).join(", ");
+  const roundNote = (engagement.round || 1) > 1 ? ` (Round ${engagement.round})` : "";
+  const text = [
+    `${rater.name},`,
+    "",
+    `You have been asked to rate ${who} on the OR Influence and Collaboration Assessment${roundNote}.`,
+    ...(roundNote ? ["You may have rated this person before. This is a new round and your earlier link no longer applies. Please use the link below."] : []),
+    `It is 15 items and takes about 6 to 8 minutes. Rate only what you have actually observed.`,
+    "",
+    "Your link is private:",
+    link,
+    "",
+    "Please do not reply to this email. This mailbox is not monitored.",
+    "",
+    "Bellomo Leadership",
+  ].join("\n");
+  try {
+    const mail = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: "Bellomo Leadership <assessments@thecourageeconomy.net>",
+        to: [rater.email],
+        subject: `Please rate ${engagement.subjectName} — OR Influence and Collaboration${roundNote}`,
+        text,
+      }),
+    });
+    if (!mail.ok) {
+      const detail = await mail.text();
+      return { ok: false, reason: detail.slice(0, 240) || "Mail was rejected." };
+    }
+    return { ok: true, reason: "" };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : "Mail could not be sent." };
+  }
+}
+
 function send(res, status, body) {
   res.status(status).json(body);
 }
@@ -366,41 +404,36 @@ export default async function handler(req, res) {
       if (!rater || !engagement) return send(res, 404, { error: "Rater not found." });
       if (rater.submittedAt) return send(res, 400, { error: "This rater already finished." });
       const link = `${originOf(req)}/?r=${rater.token}`;
-      const who = [engagement.subjectName, engagement.subjectRole, engagement.site].filter(Boolean).join(", ");
-      const roundNote = (engagement.round || 1) > 1 ? ` (Round ${engagement.round})` : "";
       const key = process.env.RESEND_API_KEY;
       if (!key) return send(res, 200, { sent: false, reason: "Mail is not configured yet. Copy the link.", link });
-      const text = [
-        `${rater.name},`,
-        "",
-        `You have been asked to rate ${who} on the OR Influence and Collaboration Assessment${roundNote}.`,
-        ...(roundNote ? ["You may have rated this person before. This is a new round and your earlier link no longer applies. Please use the link below."] : []),
-        `It is 15 items and takes about 6 to 8 minutes. Rate only what you have actually observed.`,
-        "",
-        "Your link is private:",
-        link,
-        "",
-        "Please do not reply to this email. This mailbox is not monitored.",
-        "",
-        "Bellomo Leadership",
-      ].join("\n");
-      const mail = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: "Bellomo Leadership <assessments@thecourageeconomy.net>",
-          to: [rater.email],
-          subject: `Please rate ${engagement.subjectName} — OR Influence and Collaboration${roundNote}`,
-          text,
-        }),
-      });
-      if (!mail.ok) {
-        const detail = await mail.text();
-        return send(res, 200, { sent: false, reason: detail.slice(0, 240) || "Mail was rejected.", link });
-      }
+      const result = await mailRater(key, engagement, rater, link);
+      if (!result.ok) return send(res, 200, { sent: false, reason: result.reason, link });
       rater.sentAt = new Date().toISOString();
       await save(data);
       return send(res, 200, { sent: true, reason: "", link });
+    }
+    if (req.method === "POST" && op === "sendall") {
+      const body = await readBody(req);
+      const engagement = data.engagements.find((row) => row.id === clean(body.engagementId, 80));
+      if (!engagement) return send(res, 404, { error: "Engagement not found." });
+      const targets = engagement.raters.filter((rater) => !rater.submittedAt && !rater.sentAt);
+      if (!targets.length) return send(res, 200, { sent: 0, failed: 0, total: 0, reason: "" });
+      const key = process.env.RESEND_API_KEY;
+      if (!key) return send(res, 200, { sent: 0, failed: targets.length, total: targets.length, reason: "Mail is not configured yet. Copy each link." });
+      const base = originOf(req);
+      const results = await Promise.all(
+        targets.map((rater) => mailRater(key, engagement, rater, `${base}/?r=${rater.token}`)),
+      );
+      const stamp = new Date().toISOString();
+      results.forEach((result, i) => { if (result.ok) targets[i].sentAt = stamp; });
+      const sent = results.filter((result) => result.ok).length;
+      if (sent) await save(data);
+      return send(res, 200, {
+        sent,
+        failed: targets.length - sent,
+        total: targets.length,
+        reason: results.find((result) => !result.ok)?.reason || "",
+      });
     }
     return send(res, 404, { error: "Unknown request." });
   } catch (err) {

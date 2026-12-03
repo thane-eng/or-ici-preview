@@ -388,7 +388,22 @@
             <label>Vantage point<select id="vant">${status.vantages.map((v) => `<option>${v}</option>`).join("")}</select></label>
             <div class="row"><button class="btn">Add rater</button></div>
           </form>
+          <div class="row"><button class="btn" id="send-all"></button></div>
           <div id="raters"></div>`;
+        const unsent = current.raters.filter((rater) => !rater.submittedAt && !rater.sentAt).length;
+        const sendAll = document.getElementById("send-all");
+        sendAll.textContent = unsent ? `Send all invites (${unsent})` : "All invites sent";
+        sendAll.disabled = !unsent || !status.mailReady;
+        sendAll.onclick = async () => {
+          sendAll.disabled = true;
+          document.getElementById("notice").textContent = `Sending ${unsent} invites…`;
+          try {
+            const result = await api("sendall", { engagementId: current.id });
+            const next = await api("engagements");
+            pack.engagements = next.engagements;
+            paint(result.failed ? `Sent ${result.sent} of ${result.total}. ${result.failed} did not go${result.reason ? ": " + result.reason : ""}. Use Send invite on those, or copy the link.` : `Sent ${result.sent} invites.`);
+          } catch (err) { document.getElementById("notice").textContent = err.message; sendAll.disabled = false; }
+        };
         document.getElementById("copy-report").onclick = () => copy(current.reportLink).then(() => { document.getElementById("notice").textContent = "Copied."; }).catch(() => { document.getElementById("notice").textContent = "Select the link and copy it."; });
         document.getElementById("rerun").onclick = async () => {
           try {
