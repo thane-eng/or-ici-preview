@@ -189,6 +189,15 @@
         const [x, y] = pt(i, row.score == null ? 0 : row.score);
         return (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
       }).join(" ") + " Z";
+      const hasPrior = rows.some((row) => row.prior != null);
+      const priorShape = hasPrior ? rows.map((row, i) => {
+        const [x, y] = pt(i, row.prior == null ? 0 : row.prior);
+        return (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+      }).join(" ") + " Z" : "";
+      const priorDots = hasPrior ? rows.map((row, i) => {
+        const [x, y] = pt(i, row.prior == null ? 0 : row.prior);
+        return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="#0f1f30" stroke="#9aa8b6" stroke-width="2"/>`;
+      }).join("") : "";
       const dots = rows.map((row, i) => {
         const [x, y] = pt(i, row.score == null ? 0 : row.score);
         return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="#f3efe6" stroke="#0f1f30" stroke-width="2"/>`;
@@ -206,7 +215,7 @@
         const lx = cx + cos * 198;
         const ly = cy + sin * 198;
         const lines = chunks(row.short);
-        const score = row.score == null ? "n/a" : Number(row.score).toFixed(2);
+        const score = (row.score == null ? "n/a" : Number(row.score).toFixed(2)) + (row.prior != null && row.score != null ? " (" + change(row.score, row.prior) + ")" : "");
         const lineH = 18;
         let nameYs;
         let scoreY;
@@ -233,11 +242,22 @@
       return `<figure class="web" aria-label="Spider chart of the four category means, scored from 1 to 5">
         <svg viewBox="0 0 ${W} ${H}" role="img">
           ${rings}${spokes}
+          ${hasPrior ? `<path d="${priorShape}" fill="none" stroke="#9aa8b6" stroke-width="2" stroke-dasharray="6 5" stroke-linejoin="round"/>${priorDots}` : ""}
           <path d="${shape}" fill="rgba(243,239,230,.2)" stroke="#f3efe6" stroke-width="2.25" stroke-linejoin="round"/>
           ${dots}${ticks}${labels}
         </svg>
-        <figcaption class="subtle">Observed means. The outer ring is 5, consistently true. Unable to observe is left out of the mean.</figcaption>
+        <figcaption class="subtle">Observed means. The outer ring is 5, consistently true. Unable to observe is left out of the mean.${hasPrior ? " Solid line is this round. Dashed line is the previous round." : ""}</figcaption>
       </figure>`;
+    }
+
+    function change(now, before) {
+      const d = now - before;
+      return (d > 0 ? "+" : d < 0 ? "−" : "±") + Math.abs(d).toFixed(2);
+    }
+
+    function itemMeanOf(itemId, ratings) {
+      const values = ratings.filter((row) => row.itemKey === itemId && row.value > 0);
+      return values.length ? values.reduce((a, row) => a + row.value, 0) / values.length : null;
     }
 
     function mean(catId, ratings, items) {
@@ -252,17 +272,20 @@
       const meta = await api("status");
       if (!data.found) return shell(`<h1>This report link is not valid.</h1>`);
       const who = [data.subjectName, data.subjectRole, data.site].filter(Boolean).join(" · ");
+      const prior = data.prior;
       const blocks = meta.categories.map((cat) => {
         const score = mean(cat.id, data.ratings, meta.items);
+        const before = prior ? mean(cat.id, prior.ratings, meta.items) : null;
         const notes = data.comments.filter((row) => row.categoryId === cat.id);
         const items = meta.items.filter((item) => item.categoryId === cat.id).map((item) => {
-          const values = data.ratings.filter((row) => row.itemKey === item.id && row.value > 0);
-          const itemMean = values.length ? values.reduce((a, row) => a + row.value, 0) / values.length : null;
-          return `<li style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid var(--border);padding:10px 0" class="muted"><span>${item.text}</span><b style="color:var(--fg)">${itemMean == null ? "n/a" : itemMean.toFixed(2)}</b></li>`;
+          const itemMean = itemMeanOf(item.id, data.ratings);
+          const itemBefore = prior ? itemMeanOf(item.id, prior.ratings) : null;
+          const trail = itemBefore != null && itemMean != null ? `<span class="subtle" style="font-weight:400;margin-left:8px">${change(itemMean, itemBefore)}</span>` : "";
+          return `<li style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid var(--border);padding:10px 0" class="muted"><span>${item.text}</span><span style="white-space:nowrap"><b style="color:var(--fg)">${itemMean == null ? "n/a" : itemMean.toFixed(2)}</b>${trail}</span></li>`;
         }).join("");
         return `<section class="card" style="margin-top:12px"><h2 style="font-size:20px">${cat.name}</h2>
           <p class="subtle" style="font-style:italic">${cat.theme}</p>
-          <p class="muted">Mean ${score == null ? "n/a" : score.toFixed(2)}</p>
+          <p class="muted">Mean ${score == null ? "n/a" : score.toFixed(2)}${before != null && score != null ? ` · Round ${prior.round} was ${before.toFixed(2)} (${change(score, before)})` : ""}</p>
           <div class="bar"><span style="width:${score == null ? 0 : Math.round((score / 5) * 100)}%"></span></div>
           <ul style="list-style:none;padding:0">${items}</ul>
           <div class="card" style="background:var(--elevated)"><p class="kicker">Comments</p>
@@ -272,13 +295,15 @@
       const profile = meta.categories.map((cat) => ({
         short: cat.short,
         score: mean(cat.id, data.ratings, meta.items),
+        prior: prior ? mean(cat.id, prior.ratings, meta.items) : null,
       }));
       const snapshot = profile.map((row) =>
-        `<div class="card"><div class="kicker">${esc(row.short)}</div><div style="font-family:Fraunces,Georgia,serif;font-size:28px">${row.score == null ? "n/a" : row.score.toFixed(2)}</div></div>`
+        `<div class="card"><div class="kicker">${esc(row.short)}</div><div style="font-family:Fraunces,Georgia,serif;font-size:28px">${row.score == null ? "n/a" : row.score.toFixed(2)}</div>${row.prior != null && row.score != null ? `<div class="subtle">Round ${prior.round}: ${row.prior.toFixed(2)} · ${change(row.score, row.prior)}</div>` : ""}</div>`
       ).join("");
-      shell(`<p class="kicker">Facilitator report</p><h1>${esc(data.subjectName)}</h1>
+      shell(`<p class="kicker">Facilitator report${data.round > 1 ? " · Round " + data.round : ""}</p><h1>${esc(data.subjectName)}</h1>
         <p class="muted">${esc(who)}</p>
         <p class="subtle">${data.done} of ${data.invited} raters finished. Comments are not attributed.</p>
+        ${prior ? `<p class="muted">Compared with Round ${prior.round}, where ${prior.done} of ${prior.invited} raters finished. The rater group can differ between rounds, so read the changes as direction, not precision.</p>` : ""}
         ${data.done < 3 ? `<p class="muted">Fewer than three finished responses. Treat the picture as a conversation, not a score.</p>` : ""}
         ${spiderChart(profile)}
         <div class="snap">${snapshot}</div>
@@ -333,7 +358,7 @@
         pack.engagements.forEach((row) => {
           const b = document.createElement("button");
           b.className = "pick" + (row.id === selected ? " on" : "");
-          b.innerHTML = `<b>${esc(row.subjectName)}</b><div class="${row.id === selected ? "" : "subtle"}">${row.doneCount} of ${row.raterCount} finished${row.site ? " · " + esc(row.site) : ""}</div>`;
+          b.innerHTML = `<b>${esc(row.subjectName)}</b><div class="${row.id === selected ? "" : "subtle"}">${row.doneCount} of ${row.raterCount} finished${row.round > 1 ? " · Round " + row.round : ""}${row.site ? " · " + esc(row.site) : ""}</div>`;
           b.onclick = () => { selected = row.id; paint(); };
           list.appendChild(b);
         });
@@ -353,8 +378,8 @@
         };
         const side = document.getElementById("side");
         if (!current) { side.innerHTML = `<p class="muted">Create an engagement to add raters.</p>`; return; }
-        side.innerHTML = `<h2>${esc(current.subjectName)}</h2><p class="muted">${esc([current.subjectRole, current.site].filter(Boolean).join(" · "))}</p>
-          <div class="row"><button class="ghost" id="copy-report">Copy report link</button></div>
+        side.innerHTML = `<h2>${esc(current.subjectName)}</h2><p class="muted">${esc([current.subjectRole, current.site, "Round " + current.round].filter(Boolean).join(" · "))}</p>
+          <div class="row"><button class="ghost" id="copy-report">Copy report link</button><button class="ghost" id="rerun">${current.nextId ? "Open Round " + (current.round + 1) : "Run again as Round " + (current.round + 1)}</button></div>
           <p class="link">${esc(current.reportLink)}</p>
           <h3 class="kicker">Add a rater</h3>
           <form id="add">
@@ -363,8 +388,32 @@
             <label>Vantage point<select id="vant">${status.vantages.map((v) => `<option>${v}</option>`).join("")}</select></label>
             <div class="row"><button class="btn">Add rater</button></div>
           </form>
+          <div class="row"><button class="btn" id="send-all"></button></div>
           <div id="raters"></div>`;
+        const unsent = current.raters.filter((rater) => !rater.submittedAt && !rater.sentAt).length;
+        const sendAll = document.getElementById("send-all");
+        sendAll.textContent = unsent ? `Send all invites (${unsent})` : "All invites sent";
+        sendAll.disabled = !unsent || !status.mailReady;
+        sendAll.onclick = async () => {
+          sendAll.disabled = true;
+          document.getElementById("notice").textContent = `Sending ${unsent} invites…`;
+          try {
+            const result = await api("sendall", { engagementId: current.id });
+            const next = await api("engagements");
+            pack.engagements = next.engagements;
+            paint(result.failed ? `Sent ${result.sent} of ${result.total}. ${result.failed} did not go${result.reason ? ": " + result.reason : ""}. Use Send invite on those, or copy the link.` : `Sent ${result.sent} invites.`);
+          } catch (err) { document.getElementById("notice").textContent = err.message; sendAll.disabled = false; }
+        };
         document.getElementById("copy-report").onclick = () => copy(current.reportLink).then(() => { document.getElementById("notice").textContent = "Copied."; }).catch(() => { document.getElementById("notice").textContent = "Select the link and copy it."; });
+        document.getElementById("rerun").onclick = async () => {
+          try {
+            const result = await api("rerun", { engagementId: current.id });
+            const next = await api("engagements");
+            pack.engagements = next.engagements;
+            selected = result.id;
+            paint(result.existed ? `Round ${result.round} already exists.` : `Round ${result.round} is ready with ${result.raters} raters and new private links. Send each an invite.`);
+          } catch (err) { document.getElementById("notice").textContent = err.message; }
+        };
         document.getElementById("add").onsubmit = async (event) => {
           event.preventDefault();
           try {
